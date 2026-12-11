@@ -1,0 +1,630 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+# dps-coolify-marker (used by install.sh / uninstall.sh to identify this tool)
+"""
+dps - Coolify-Aware Docker Process Viewer
+
+Maps Docker containers on a Coolify server to human-readable panel names,
+projects, servers, networks and network exposure status.
+
+Repository : https://github.com/alfannite/alias-command-clfy
+License    : MIT
+Requires   : Python 3.8+ (standard library only), Docker CLI
+"""
+
+import sys
+
+if sys.version_info < (3, 8):  # pragma: no cover
+    sys.stderr.write(
+        "dps: Python 3.8+ is required (found %d.%d)\n" % sys.version_info[:2]
+    )
+    sys.exit(1)
+
+import argparse  # noqa: E402
+import json  # noqa: E402
+import os  # noqa: E402
+import re  # noqa: E402
+import shutil  # noqa: E402
+import socket  # noqa: E402
+import subprocess  # noqa: E402
+import unicodedata  # noqa: E402
+
+VERSION = "1.0.0"
+REPO_URL = "https://github.com/alfannite/alias-command-clfy"
+PROG = os.path.basename(sys.argv[0]) or "dps"
+
+DOCKER_TIMEOUT = 30  # seconds per docker CLI call
+INSPECT_BATCH = 100  # container IDs per `docker inspect` call
+FALLBACK_SIZE = (120, 24)  # used when the terminal size cannot be detected
+
+SYSTEM_PROJECT = "coolify-sys"
+
+# (header, row key, minimum width when shrinking, shrink tier)
+# Columns in a lower tier are shrunk first; ACCESS and PANEL NAME are kept last.
+COLUMNS = [
+    ("ST", "st", 3, 9),
+    ("SERVER", "server", 5, 0),
+    ("PROJECT", "project", 6, 0),
+    ("PANEL NAME", "panel", 8, 1),
+    ("CONTAINER", "container", 6, 0),
+    ("NETWORK", "network", 6, 0),
+    ("ACCESS", "access", 18, 2),
+]
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
+
+BOX_UNICODE = {
+    "h": "\u2500", "v": "\u2502",
+    "tl": "\u250c", "tm": "\u252c", "tr": "\u2510",
+    "ml": "\u251c", "mm": "\u253c", "mr": "\u2524",
+    "bl": "\u2514", "bm": "\u2534", "br": "\u2518",
+    "hh": "\u2550", "hl": "\u255e", "hm": "\u256a", "hr": "\u2561",
+    "ell": "\u2026",
+}
+BOX_ASCII = {
+    "h": "-", "v": "|",
+    "tl": "+", "tm": "+", "tr": "+",
+    "ml": "+", "mm": "+", "mr": "+",
+    "bl": "+", "bm": "+", "br": "+",
+    "hh": "=", "hl": "+", "hm": "+", "hr": "+",
+    "ell": "~",
+}
+
+
+class DpsError(Exception):
+    """Fatal, user-facing error."""
+
+    def __init__(self, message, code=1):
+        super().__init__(message)
+        self.code = code
+
+
+# --------------------------------------------------------------------------- #
+# Docker access
+# --------------------------------------------------------------------------- #
+def run_docker(args):
+    """Run a docker CLI command and return (returncode, stdout, stderr)."""
+    try:
+        proc = subprocess.run(
+            ["docker"] + list(args),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            timeout=DOCKER_TIMEOUT,
+        )
+    except FileNotFoundError:
+        raise DpsError(
+            "Docker CLI not found in PATH.\n"
+            "  Install Docker: https://docs.docker.com/engine/install/",
+            127,
+        )
+    except PermissionError:
+        raise DpsError("Cannot execute the 'docker' binary (permission denied).", 126)
+    except subprocess.TimeoutExpired:
+        raise DpsError(
+            "Docker did not respond within %ds.\n"
+            "  Check the service: systemctl status docker" % DOCKER_TIMEOUT
+        )
+    return (
+        proc.returncode,
+        proc.stdout.decode("utf-8", "replace"),
+        proc.stderr.decode("utf-8", "replace"),
+    )
+
+
+def docker_error(stderr):
+    """Translate docker CLI stderr into a friendly DpsError."""
+    low = stderr.lower()
+    if "permission denied" in low:
+        return DpsError(
+            "Permission denied while accessing the Docker socket.\n"
+            "  Fix: run with sudo, or add your user to the 'docker' group:\n"
+            "    sudo usermod -aG docker \"$USER\"   # then log out and back in"
+        )
+    if (
+        "cannot connect to the docker daemon" in low
+        or "is the docker daemon running" in low
+        or "error during connect" in low
+    ):
+        return DpsError(
+            "Docker daemon is not running or unreachable.\n"
+            "  Fix: sudo systemctl start docker"
+        )
+    return DpsError("docker command failed: " + (stderr.strip() or "unknown error"))
+
+
+def list_container_ids(include_stopped):
+    args = ["ps", "-q", "--no-trunc"]
+    if include_stopped:
+        args.append("-a")
+    rc, out, err = run_docker(args)
+    if rc != 0:
+        raise docker_error(err)
+    seen, ids = set(), []
+    for line in out.splitlines():
+        cid = line.strip()
+        if cid and cid not in seen:
+            seen.add(cid)
+            ids.append(cid)
+    return ids
+
+
+def inspect_containers(ids):
+    """Return parsed `docker inspect` objects for the given IDs."""
+    result = []
+    for start in range(0, len(ids), INSPECT_BATCH):
+        batch = ids[start:start + INSPECT_BATCH]
+        rc, out, err = run_docker(["inspect", "--type", "container"] + batch)
+        data = None
+        if out.strip():
+            try:
+                data = json.loads(out)
+            except ValueError:
+                data = None
+        if rc != 0 and not data:
+            low = err.lower()
+            # Containers removed between `docker ps` and `docker inspect`.
+            if "no such object" in low or "no such container" in low:
+                continue
+            raise docker_error(err)
+        if data is None:
+            if rc == 0 and not out.strip():
+                continue
+            raise DpsError("Could not parse 'docker inspect' JSON output.")
+        if isinstance(data, list):
+            result.extend(item for item in data if isinstance(item, dict))
+    return result
+
+
+# --------------------------------------------------------------------------- #
+# Parsing
+# --------------------------------------------------------------------------- #
+def as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def clean(text):
+    """Make a value safe to print in one table cell (no control characters)."""
+    text = ANSI_ESCAPE.sub("", "" if text is None else str(text))
+    return "".join(ch if ch.isprintable() else " " for ch in text).strip()
+
+
+def first_label(labels, keys):
+    for key in keys:
+        value = clean(labels.get(key))
+        if value:
+            return value
+    return ""
+
+
+def is_system_container(name, labels):
+    """Coolify's own containers: coolify, coolify-db, coolify-proxy, ..."""
+    if labels.get("coolify.projectName"):
+        return False
+    return name == "coolify" or name.startswith("coolify-")
+
+
+def is_loopback(ip):
+    ip = ip.strip().strip("[]").lower()
+    return ip in ("::1", "localhost", "::ffff:127.0.0.1") or ip.startswith("127.")
+
+
+def collect_bindings(net_settings, host_config):
+    """List of (host_ip, host_port, proto).
+
+    Uses live NetworkSettings.Ports; falls back to HostConfig.PortBindings
+    (e.g. for stopped containers, where live ports are empty).
+    """
+    sources = (as_dict(net_settings.get("Ports")), as_dict(host_config.get("PortBindings")))
+    for source in sources:
+        bindings = []
+        for spec, binds in source.items():
+            if not isinstance(binds, list):
+                continue  # exposed but not published (value is null)
+            spec = str(spec)
+            proto = spec.split("/", 1)[1].lower() if "/" in spec else "tcp"
+            for bind in binds:
+                bind = as_dict(bind)
+                bindings.append(
+                    (clean(bind.get("HostIp")), clean(bind.get("HostPort")), proto)
+                )
+        if bindings:
+            return bindings
+    return []
+
+
+def port_sort_key(label):
+    digits = ""
+    for ch in label:
+        if not ch.isdigit():
+            break
+        digits += ch
+    return (int(digits) if digits else 10 ** 9, label)
+
+
+def format_ports(labels):
+    return ",".join(":" + p for p in sorted(labels, key=port_sort_key))
+
+
+def has_proxy_labels(labels):
+    if labels.get("traefik.enable", "").strip().lower() == "true":
+        return True
+    return any(key.startswith("caddy") for key in labels)
+
+
+def detect_access(network_mode, bindings, labels):
+    """Return (access_text, kind) where kind is EXPOSE / LOCAL / PRIVATE."""
+    if network_mode == "host":
+        return "EXPOSE (host-net)", "EXPOSE"
+    exposed, local = set(), set()
+    for host_ip, host_port, proto in bindings:
+        label = host_port or "*"
+        if proto != "tcp":
+            label += "/" + proto
+        # 0.0.0.0, ::, empty or any non-loopback host IP is reachable from outside.
+        (local if is_loopback(host_ip) else exposed).add(label)
+    if exposed:
+        return "EXPOSE (%s)" % format_ports(exposed), "EXPOSE"
+    if local:
+        return "LOCAL (%s)" % format_ports(local), "LOCAL"
+    if has_proxy_labels(labels):
+        return "PRIVATE (proxy)", "PRIVATE"
+    return "PRIVATE (internal)", "PRIVATE"
+
+
+def build_row(container, hostname):
+    config = as_dict(container.get("Config"))
+    raw_labels = as_dict(config.get("Labels"))
+    labels = {str(k): ("" if v is None else str(v)) for k, v in raw_labels.items()}
+    state = as_dict(container.get("State"))
+    host_config = as_dict(container.get("HostConfig"))
+    net_settings = as_dict(container.get("NetworkSettings"))
+
+    name = clean(container.get("Name")).lstrip("/")
+    if not name:
+        name = clean(container.get("Id"))[:12] or "?"
+
+    status = clean(state.get("Status")).lower()
+    if state.get("Restarting") is True or status == "restarting":
+        st = "RST"
+    elif status == "running" or (
+        not status and state.get("Running") is True and state.get("Paused") is not True
+    ):
+        st = "UP"
+    else:
+        st = "OFF"
+
+    system = is_system_container(name, labels)
+    server = first_label(labels, ["coolify.serverName"]) or hostname
+    if system:
+        project = SYSTEM_PROJECT
+    else:
+        project = first_label(labels, ["coolify.projectName", "com.docker.compose.project"]) or "-"
+    panel = first_label(
+        labels,
+        ["coolify.resourceName", "coolify.serviceName", "coolify.name", "com.docker.compose.service"],
+    ) or name
+
+    network_mode = clean(host_config.get("NetworkMode"))
+    networks = sorted(clean(n) for n in as_dict(net_settings.get("Networks")).keys())
+    networks = [n for n in networks if n]
+    if network_mode == "host":
+        network = "host"
+    elif networks:
+        network = ",".join(networks)
+    elif network_mode.startswith("container:"):
+        network = "container:" + network_mode.split(":", 1)[1][:12]
+    else:
+        network = network_mode or "-"
+
+    access, kind = detect_access(network_mode, collect_bindings(net_settings, host_config), labels)
+
+    return {
+        "st": st,
+        "server": server,
+        "project": project,
+        "panel": panel,
+        "container": name,
+        "network": network,
+        "access": access,
+        "kind": kind,
+        "system": system,
+    }
+
+
+def sort_rows(rows):
+    """User projects first (project, panel), Coolify system containers last."""
+    return sorted(
+        rows,
+        key=lambda r: (
+            r["system"],
+            r["project"].lower(),
+            r["panel"].lower(),
+            r["container"].lower(),
+        ),
+    )
+
+
+def filter_rows(rows, terms):
+    terms = [t.lower() for t in terms if t.strip()]
+    if not terms:
+        return rows
+    out = []
+    for row in rows:
+        haystack = " ".join(row[col[1]] for col in COLUMNS).lower()
+        if all(term in haystack for term in terms):
+            out.append(row)
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Rendering
+# --------------------------------------------------------------------------- #
+def char_width(ch):
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def text_width(text):
+    return sum(char_width(ch) for ch in text)
+
+
+def truncate(text, width, ellipsis):
+    """Cut text to at most `width` display cells. Never returns negative sizes."""
+    if width <= 0:
+        return ""
+    if text_width(text) <= width:
+        return text
+    if width <= text_width(ellipsis):
+        return ellipsis[:width]
+    room = width - text_width(ellipsis)
+    out, used = [], 0
+    for ch in text:
+        w = char_width(ch)
+        if used + w > room:
+            break
+        out.append(ch)
+        used += w
+    return "".join(out) + ellipsis
+
+
+def fit_widths(natural, minimum, tiers, available):
+    """Shrink columns until the table fits `available` terminal cells.
+
+    Lowest tier first; inside a tier, the column with the most slack first.
+    A column never goes below its minimum (always >= 1), so widths can never
+    become zero or negative. If even the minimums do not fit, the terminal
+    simply wraps the lines.
+    """
+    widths = list(natural)
+    n = len(widths)
+    overflow = sum(widths) + 3 * n + 1 - available
+    while overflow > 0:
+        candidates = [i for i in range(n) if widths[i] > minimum[i]]
+        if not candidates:
+            break
+        tier = min(tiers[i] for i in candidates)
+        i = max((j for j in candidates if tiers[j] == tier),
+                key=lambda j: widths[j] - minimum[j])
+        widths[i] -= 1
+        overflow -= 1
+    return widths
+
+
+class Painter:
+    CODES = {
+        "bold": "1", "dim": "2", "red": "31", "green": "32", "yellow": "33",
+        "cyan": "36", "bold_red": "1;31",
+    }
+
+    def __init__(self, enabled):
+        self.enabled = enabled
+
+    def __call__(self, text, style):
+        if not self.enabled or not style or not text:
+            return text
+        return "\033[%sm%s\033[0m" % (self.CODES[style], text)
+
+
+ST_STYLE = {"UP": "green", "RST": "yellow", "OFF": "red"}
+
+
+def access_style(row):
+    if row["kind"] == "EXPOSE":
+        return "bold_red"
+    if row["kind"] == "LOCAL":
+        return "yellow"
+    if row["access"] == "PRIVATE (proxy)":
+        return "cyan"
+    return "green"
+
+
+def cell_style(row, key):
+    if key == "st":
+        return ST_STYLE.get(row["st"])
+    if key == "access":
+        return access_style(row)
+    if row["system"] or row["st"] == "OFF":
+        return "dim"
+    return None
+
+
+def render_table(rows, wide, box, paint, term_width):
+    keys = [col[1] for col in COLUMNS]
+    headers = [col[0] for col in COLUMNS]
+    natural = [
+        max([text_width(h)] + [text_width(r[k]) for r in rows])
+        for h, k in zip(headers, keys)
+    ]
+    if wide:
+        widths = natural
+    else:
+        # Pass 1: keep headers readable. Pass 2 (very narrow terminals only):
+        # go down to the hard minimums.
+        soft = [max(1, min(max(col[2], text_width(col[0])), nat))
+                for col, nat in zip(COLUMNS, natural)]
+        hard = [max(1, min(col[2], nat)) for col, nat in zip(COLUMNS, natural)]
+        tiers = [col[3] for col in COLUMNS]
+        widths = fit_widths(natural, soft, tiers, term_width)
+        widths = fit_widths(widths, hard, tiers, term_width)
+
+    def hline(left, mid, right, fill):
+        return left + mid.join(fill * (w + 2) for w in widths) + right
+
+    def line(values, styles):
+        cells = []
+        for value, width, style in zip(values, widths, styles):
+            text = truncate(value, width, box["ell"])
+            cells.append(" " + paint(text, style) + " " * (width - text_width(text) + 1))
+        return box["v"] + box["v"].join(cells) + box["v"]
+
+    out = [hline(box["tl"], box["tm"], box["tr"], box["h"])]
+    out.append(line(headers, ["bold"] * len(headers)))
+    out.append(hline(box["hl"], box["hm"], box["hr"], box["hh"]))
+    previous_group = None
+    for row in rows:
+        group = (row["system"], row["project"].lower())
+        if previous_group is not None and group != previous_group:
+            out.append(hline(box["ml"], box["mm"], box["mr"], box["h"]))
+        previous_group = group
+        out.append(line([row[k] for k in keys], [cell_style(row, k) for k in keys]))
+    out.append(hline(box["bl"], box["bm"], box["br"], box["h"]))
+    return "\n".join(out)
+
+
+def render_footer(rows, hostname, terms, paint):
+    counts = {"EXPOSE": 0, "LOCAL": 0, "PRIVATE": 0}
+    for row in rows:
+        counts[row["kind"]] += 1
+    total = len(rows)
+    parts = [
+        "%s container%s" % (paint(str(total), "bold"), "" if total == 1 else "s"),
+        "EXPOSE: " + paint(str(counts["EXPOSE"]), "bold_red" if counts["EXPOSE"] else None),
+        "LOCAL: " + paint(str(counts["LOCAL"]), "yellow" if counts["LOCAL"] else None),
+        "PRIVATE: " + paint(str(counts["PRIVATE"]), "green" if counts["PRIVATE"] else None),
+        "host: " + paint(hostname, "bold"),
+    ]
+    footer = " " + " | ".join(parts)
+    if terms:
+        footer += paint("  (filter: %s)" % " ".join(terms), "dim")
+    return footer
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+def build_parser():
+    epilog = (
+        "examples:\n"
+        "  {p}                    show running containers\n"
+        "  {p} expose             only containers exposed to the network\n"
+        "  {p} net-database       containers attached to network 'net-database'\n"
+        "  {p} prod postgres      rows matching BOTH 'prod' AND 'postgres'\n"
+        "  {p} -a                 include stopped containers (OFF)\n"
+        "  {p} -w                 wide mode, no truncation\n"
+        "\n"
+        "ACCESS column:\n"
+        "  EXPOSE (host-net)    container uses the host network stack\n"
+        "  EXPOSE (:port,...)   port bound to 0.0.0.0 / :: / a non-loopback host IP\n"
+        "  LOCAL (:port,...)    port bound to 127.0.0.1 / ::1 only\n"
+        "  PRIVATE (proxy)      no host port, reachable via Traefik/Caddy proxy\n"
+        "  PRIVATE (internal)   no host port, internal Docker network only\n"
+        "\n"
+        "Colors are disabled when output is not a TTY or NO_COLOR is set.\n"
+        "{url}"
+    ).format(p=PROG, url=REPO_URL)
+    parser = argparse.ArgumentParser(
+        prog=PROG,
+        description="Coolify-aware Docker process viewer: maps containers to Coolify "
+        "panel names, projects, servers, networks and network exposure.",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        add_help=False,
+    )
+    parser.add_argument(
+        "filters", nargs="*", metavar="KEYWORD",
+        help="case-insensitive filter across all columns; every keyword must match",
+    )
+    parser.add_argument("-a", "--all", action="store_true",
+                        help="include stopped containers (OFF)")
+    parser.add_argument("-w", "--wide", action="store_true",
+                        help="wide mode: do not truncate columns")
+    parser.add_argument("-v", "--version", action="version",
+                        version="%s %s" % (PROG, VERSION),
+                        help="show version and exit")
+    parser.add_argument("-h", "--help", action="help",
+                        help="show this help and exit")
+    return parser
+
+
+def use_color():
+    if os.environ.get("NO_COLOR", "") != "":
+        return False
+    if os.environ.get("TERM", "") == "dumb":
+        return False
+    try:
+        return sys.stdout.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+def supports_unicode():
+    encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+    try:
+        "".join(BOX_UNICODE.values()).encode(encoding)
+        return True
+    except (UnicodeEncodeError, LookupError):
+        return False
+
+
+def main(argv=None):
+    args = build_parser().parse_intermixed_args(argv)
+
+    try:
+        sys.stdout.reconfigure(errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
+    try:
+        ids = list_container_ids(args.all)
+        containers = inspect_containers(ids) if ids else []
+    except DpsError as exc:
+        sys.stderr.write("%s: error: %s\n" % (PROG, exc))
+        return exc.code
+
+    hostname = clean(socket.gethostname()) or "localhost"
+
+    if not containers:
+        if args.all:
+            print("No containers found on %s." % hostname)
+        else:
+            print("No running containers found on %s. (use -a to include stopped ones)" % hostname)
+        return 0
+
+    rows = filter_rows(sort_rows(build_row(c, hostname) for c in containers), args.filters)
+    if not rows:
+        print("No containers match: %s" % " ".join(args.filters))
+        return 0
+
+    paint = Painter(use_color())
+    box = BOX_UNICODE if supports_unicode() else BOX_ASCII
+    term_width = shutil.get_terminal_size(FALLBACK_SIZE).columns
+    sys.stdout.write(render_table(rows, args.wide, box, paint, term_width) + "\n")
+    sys.stdout.write(render_footer(rows, hostname, args.filters, paint) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:
+        # Output piped into e.g. `head`: exit quietly.
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+        except OSError:
+            pass
+        sys.exit(141)
