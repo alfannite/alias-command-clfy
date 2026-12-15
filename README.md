@@ -8,6 +8,13 @@
 - Installs as a permanent command in `/usr/local/bin` (no `~/.bashrc` edits).
 - Read-only: it only runs `docker ps` and `docker inspect`.
 
+## Tools
+
+| Command | Description | Guide |
+| --- | --- | --- |
+| `dps` | Maps running Docker containers to Coolify project/panel names, networks, and host exposure in one table. | [dps Guide](#the-problem) |
+| `dnet` | Audits private Docker network isolation (`net-database`) and verifies host port bindings, external blocking, and internal DB reachability. | [dnet Guide](./docs/dnet.md) |
+
 ## The problem
 
 Coolify names containers after random resource UUIDs:
